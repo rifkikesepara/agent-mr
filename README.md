@@ -24,7 +24,7 @@ Windows çıktısı `src-tauri/target/release/agent-mr.exe` yolunda oluşur. İm
 
 1. Hesap bağlamadan gelen kutusundaki örneklerden birini aç. Örnekler gerçek sağlayıcılara gönderilmez.
 2. Masaüstünde **Hesap bağla** üzerinden GitLab.com, şirket GitLab sunucusu veya GitHub.com hesabını ekle. Yalnızca güvendiğin HTTPS sunucusunu kullan. GitLab için API okuma, GitHub için hedef depoda PR ve genel yorum okuma yetkileri gerekir. Git işlemlerinin yazma yetkisi istenmez. Yenileme elle başlatılır.
-3. Sağlayıcılar ekranında mevcut CLI sürümlerini kontrol et. Codex veya Claude Code oturumunu önceden terminalde aç. Antigravity şimdilik yalnızca algılanır.
+3. Sağlayıcılar ekranında mevcut CLI sürümlerini kontrol et. Codex, Claude Code veya Antigravity oturumunu önceden terminalde aç. Deneysel Antigravity desteği plan modu, sandbox ve stream-json özelliklerini gerektirir.
 4. Bir yorum dizisi seç. Ek bağlamı elle yazabilir veya kişisel Jira Cloud REST isteğiyle başlık ve açıklamayı alabilirsin. Kart yazma işlemi yok. Kişisel erişim yalnızca kurumun izin verdiği ortamlarda kullanılmalı. Dağıtım için yetkilendirme incelemesi sürüyor.
 5. **Analiz et** yalnızca yorum bağlamını gönderir. **Düzeltme öner** için güvendiğin yerel depoda aynı kaynak commit’ini aç ve dosyayı doğrula. Gönderilecek metni ve kaynak kodunu kontrol et. Seçilen CLI sağlayıcısı bunları kendi sunucularında işleyebilir.
 6. Öneri tek bir benzersiz metin bölümüyle sınırlıdır. Alt görev menüsünden test önerisi veya kod incelemesi iste. Kitin rol, devir ve paralellik limitleri geçerlidir. Birden fazla uygun CLI varsa aynı öneriyi paralel inceleyebilirler. Bu adım ek token tüketir.

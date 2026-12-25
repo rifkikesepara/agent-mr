@@ -116,7 +116,7 @@
           : estimate;
         return {
           id,
-          available: !!providers[id] && id !== "agy",
+          available: !!providers[id],
           allowed: true,
           work: Math.max(work, estimate),
           transfer: 0,
@@ -171,7 +171,7 @@
           : baseline;
         return {
           id,
-          available: !!providers[id] && id !== "agy",
+          available: !!providers[id],
           allowed:
             permission("delegate", {}, kit.permissions) !== "deny" &&
             permission("analyze", {}, kit.permissions) !== "deny",
@@ -764,7 +764,7 @@
             </div>
             <p>{providers[id] || id + " · PATH üzerinde aranır"}</p>
             {#if id === "agy"}<small
-                >Yalnızca sürüm denetimi. Çalıştırma desteği henüz kapalı.</small
+                >Deneysel · Plan modu ve CLI korumalı ortamı gerekir.</small
               >{/if}
           </div>{/each}
       {:else}
@@ -951,9 +951,7 @@
               >{#each candidates as a}<option
                   value={a.id}
                   disabled={!!a.blocked}
-                  >{label[a.id]} · {a.id === "agy"
-                    ? "Devre dışı"
-                    : a.blocked || "~" + a.total + " token"}</option
+                  >{label[a.id]} · {a.blocked || "~" + a.total + " token"}</option
                 >{/each}</select
             ></label
           >
