@@ -28,6 +28,8 @@
   } from "@lucide/svelte";
   import { parse, stringify } from "yaml";
   import initial from "../kits/default.yaml?raw";
+  import { marked } from "marked";
+  import DOMPurify from "dompurify";
   import { suggest } from "./kit.mjs";
   import { rank, validateKit, permission } from "./router.mjs";
   import logo from "../logo.svg";
@@ -321,6 +323,9 @@
       projects,
       autoCommit,
       autoUpdate,
+      workspaces,
+      reviewHistory,
+      automaticGroups,
     });
     if (desktop) await invoke("save", { value });
     else localStorage.setItem("agentmr", value);
@@ -418,6 +423,20 @@
       : "Kurulum tamamlandı. PATH güncellemesi için uygulamayı yeniden başlat.";
   }
   onMount(() => {
+    const timer = setInterval(() => {
+      if (desktop && automaticGroup && !busy && !modal) {
+        void work("Grup MR’ları denetleniyor", scanWorkspace);
+        return;
+      }
+      if (
+        selected?.source === "GitLab" &&
+        !demo &&
+        !busy &&
+        !modal &&
+        page === nav[0].id
+      )
+        void detectHead();
+    }, 60000);
     void work("Açılıyor", async () => {
       const s = JSON.parse(
         desktop
@@ -433,6 +452,9 @@
       projects = s.projects || {};
       autoCommit = s.autoCommit === true;
       autoUpdate = s.autoUpdate === true;
+      workspaces = s.workspaces || {};
+      reviewHistory = s.reviewHistory || {};
+      automaticGroups = s.automaticGroups || {};
       if (desktop) {
         version = await getVersion();
         await refreshShare();
@@ -442,8 +464,16 @@
       await probe();
       if (acc) await sync();
     });
+    return () => clearInterval(timer);
   });
-  function api(a: any, op: string, secret = "", r: any = {}, card = "") {
+  function api(
+    a: any,
+    op: string,
+    secret = "",
+    r: any = {},
+    card = "",
+    payload?: object,
+  ) {
     if (!desktop)
       throw Error(
         "Hesap ve CLI bağlantıları için AgentMR masaüstü uygulamasını açın.",
@@ -455,14 +485,26 @@
       repo: r.repo || "",
       id: r.id || 0,
       key: card,
+      payload,
     });
   }
   async function sync() {
-    selected = null;
-    threads = [];
-    rows = [];
-    if (acc) rows = await api(acc, "list");
-    else
+    if (acc) {
+      const previous = selected;
+      rows =
+        workspace && gitlabAccount
+          ? await api(acc, "group", "", { repo: workspace })
+          : await api(acc, "list");
+      if (
+        previous &&
+        rows.some((r) => r.id === previous.id && r.repo === previous.repo)
+      )
+        await detectHead();
+      else {
+        selected = null;
+        threads = [];
+      }
+    } else
       notice =
         "Örnek veriler gösteriliyor. Kendi incelemelerini görmek için hesap bağla.";
   }
@@ -489,7 +531,262 @@
     jira = "";
     key = (r.branch + " " + r.title).match(/[A-Z][A-Z0-9]+-\d+/)?.[0] || "";
     cmd = "";
+    expanded = false;
+    publishAfterReview = false;
+    latestHead = "";
+    reviewHead = "";
+    evidence = null;
+    feedback = {};
     threads = demo ? r.threads : await api(acc, "threads", "", r);
+    reviewHead =
+      threads[0]?.sha ||
+      r.sha ||
+      (r.source === "GitLab" && !demo ? await api(acc, "head", "", r) : "");
+  }
+  let workspaces = $state<Record<string, string>>({}),
+    workspaceInput = $state("");
+  let workspaceKey = $derived(JSON.stringify([acc?.host, acc?.user]));
+  let workspace = $derived(workspaces[workspaceKey] || "");
+  let automaticGroups = $state<Record<string, boolean>>({});
+  let groupKey = $derived(JSON.stringify([workspaceKey, workspace]));
+  let automaticGroup = $derived(
+    !!workspace && automaticGroups[groupKey] === true,
+  );
+  const skippedAutomatic = new Set<string>();
+  let gitlabAccount = $derived(!!acc && acc.host !== "https://github.com");
+  let expanded = $state(false),
+    reviewHead = $state(""),
+    latestHead = $state("");
+  let reviewHistory = $state<
+    Record<string, { sha: string; summary: string; published?: boolean }>
+  >({});
+  let reviewKey = $derived(
+    JSON.stringify([acc?.host, acc?.user, selected?.repo, selected?.id]),
+  );
+  let previousReview = $derived(reviewHistory[reviewKey]);
+  let feedback = $state<Record<string, { sha: string; summary: string }>>({});
+  let evidence = $state<any>(null);
+  let reviewProvider = $state("");
+  let publishAfterReview = $state(false);
+  let monitorId = 0;
+  async function setWorkspace(useGroup: boolean) {
+    const input = workspaceInput.trim();
+    const url = useGroup ? new URL(input) : null;
+    if (
+      url &&
+      (url.origin !== acc.host ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash)
+    )
+      throw Error("Bağlı GitLab sunucusundaki grubun tam adresini girin.");
+    const group = url?.pathname.replace(/^\/+|\/+$/g, "") || "";
+    if (useGroup && !group) throw Error("GitLab grup yolu gerekli.");
+    const result = group
+      ? await api(acc, "group", "", { repo: group })
+      : await api(acc, "list");
+    workspaces[workspaceKey] = group;
+    rows = result;
+    workspaceInput = "";
+    selected = null;
+    threads = [];
+    await persist();
+  }
+  async function detectHead() {
+    if (!selected || demo || selected.source !== "GitLab") return;
+    const r = selected,
+      accountAtStart = acc,
+      request = ++monitorId;
+    try {
+      const sha = await api(acc, "head", "", r);
+      if (request === monitorId && selected === r && acc === accountAtStart)
+        latestHead = sha === reviewHead ? "" : sha;
+    } catch {
+      /* Manual refresh displays connection errors. */
+    }
+  }
+  function markdown(body: string) {
+    return DOMPurify.sanitize(marked.parse(body, { async: false }), {
+      ALLOWED_TAGS: [
+        "p",
+        "br",
+        "pre",
+        "code",
+        "strong",
+        "em",
+        "del",
+        "ul",
+        "ol",
+        "li",
+        "blockquote",
+        "hr",
+        "table",
+        "thead",
+        "tbody",
+        "tr",
+        "td",
+        "th",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "input",
+      ],
+      ALLOWED_ATTR: ["type", "checked", "disabled", "start"],
+    });
+  }
+  async function chooseThread(i: number) {
+    thread = i;
+    evidence = null;
+    if (!demo && selected.source === "GitLab" && active?.path && reviewHead) {
+      const selectedThread = active;
+      const result = await getEvidence(selectedThread);
+      if (active === selectedThread) evidence = result;
+    }
+  }
+  async function reloadReview() {
+    const wide = expanded;
+    const activeId = active?.id;
+    await openReview(selected);
+    expanded = wide;
+    const index = threads.findIndex((t) => t.id && t.id === activeId);
+    if (index >= 0) thread = index;
+  }
+  function getEvidence(t: any) {
+    return api(acc, "evidence", "", selected, "", {
+      sha: reviewHead,
+      path: t.path,
+      line: t.line,
+      positionSha: t.positionSha,
+    });
+  }
+  function bounded(value: string, limit: number) {
+    const encoder = new TextEncoder();
+    if (encoder.encode(value).length <= limit) return value;
+    return (
+      new TextDecoder().decode(encoder.encode(value).slice(0, limit)) +
+      "\n[Bağlam kısaltıldı]"
+    );
+  }
+  async function reviewAnalyze(mode: string, data: object) {
+    const agent =
+      reviewProvider || kit.roles.implement.find((id: string) => providers[id]);
+    if (!agent || permission("analyze", {}, kit.permissions) === "deny")
+      throw Error("İzinli ve kurulu bir CLI gerekli.");
+    const context = bounded(
+      JSON.stringify(data),
+      Math.min(42000, Math.max(1000, (kit.limits.tokens - 650) * 3)),
+    );
+    const result = await invoke<any>("analyze", {
+      agent,
+      context,
+      old: "",
+      edit: false,
+      reviewMode: mode,
+    });
+    return result.summary as string;
+  }
+  async function runMrReview(publish: boolean) {
+    await generateReview(selected, reviewHead, threads);
+    if (publish) await publishReview();
+  }
+  async function generateReview(mr: any, sha: string, comments: any[]) {
+    const diff = await api(acc, "diff", "", mr, "", { sha });
+    if (!diff.files.some((f: any) => f.diff))
+      throw Error("İncelemek için okunabilir bir kod farkı bulunamadı.");
+    const notes = comments
+      .filter((t) => !t.resolved && !t.body.includes("<!-- agentmr-review:"))
+      .map((t) => ({ path: t.path, body: bounded(t.body, 800) }));
+    const summary = await reviewAnalyze("mr", {
+      title: mr.title,
+      sha,
+      diff,
+      existingNotes: notes.slice(0, 16),
+      rules: kit.rules,
+    });
+    const key = keyFor(mr);
+    reviewHistory[key] = { sha, summary, published: false };
+    await persist();
+    return reviewHistory[key];
+  }
+  function keyFor(mr: any) {
+    return JSON.stringify([acc?.host, acc?.user, mr?.repo, mr?.id]);
+  }
+  async function publishReview() {
+    const review = previousReview;
+    if (!review || review.sha !== reviewHead || latestHead)
+      throw Error("Önce güncel commit’i analiz edin.");
+    await sendReview(selected, review);
+  }
+  async function sendReview(
+    mr: any,
+    review: { sha: string; summary: string },
+    automatic = false,
+  ) {
+    const result = await api(acc, "post_review", "", mr, "", {
+      sha: review.sha,
+      body: bounded(review.summary, 6200),
+      automatic,
+    });
+    reviewHistory[keyFor(mr)] = { ...review, published: true };
+    await persist();
+    notice = result.duplicate
+      ? "Bu commit için AgentMR yorumu zaten var."
+      : "İnceleme GitLab’a yorum olarak eklendi.";
+  }
+  async function scanWorkspace() {
+    const items = (await api(acc, "group", "", { repo: workspace })) as any[];
+    rows = items;
+    await detectHead();
+    const mr = items.find(
+      (r) =>
+        r.sha &&
+        !r.draft &&
+        !skippedAutomatic.has(keyFor(r) + r.sha) &&
+        !(
+          reviewHistory[keyFor(r)]?.sha === r.sha &&
+          reviewHistory[keyFor(r)]?.published
+        ),
+    );
+    if (!mr) return;
+    try {
+      const previous = reviewHistory[keyFor(mr)];
+      const review =
+        previous?.sha === mr.sha
+          ? previous
+          : await generateReview(mr, mr.sha, await api(acc, "threads", "", mr));
+      await sendReview(mr, review, true);
+    } catch (e) {
+      skippedAutomatic.add(keyFor(mr) + mr.sha);
+      if (/HTTP (401|403)/.test(String(e))) {
+        automaticGroups[groupKey] = false;
+        await persist();
+      }
+      throw e;
+    }
+  }
+  async function checkThreads(all: boolean) {
+    const targets = all
+      ? threads.filter((t) => t.resolvable && !t.resolved)
+      : [active];
+    let diff: any;
+    for (const t of targets) {
+      if (!t?.resolvable || t.resolved) continue;
+      const proof = t.path ? await getEvidence(t) : null;
+      if (t === active) evidence = proof;
+      if (!proof?.code)
+        diff ??= await api(acc, "diff", "", selected, "", { sha: reviewHead });
+      const summary = await reviewAnalyze("thread", {
+        sha: reviewHead,
+        comment: t.body,
+        path: t.path,
+        line: t.line,
+        proof,
+        diff,
+      });
+      feedback[t.id] = { sha: reviewHead, summary };
+    }
   }
   function src() {
     return {
@@ -636,6 +933,9 @@
             return;
           }
           account = +e.currentTarget.value;
+          selected = null;
+          threads = [];
+          rows = [];
           void work("Yükleniyor", async () => {
             await persist();
             await sync();
@@ -746,7 +1046,53 @@
             /></label
           >
         </div>
-        <div class={["split", { detail: !!selected }]}>
+        {#if gitlabAccount}
+          <form
+            class="workspace-picker"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void work("Grup alınıyor", () => setWorkspace(true));
+            }}
+          >
+            <input
+              aria-label="GitLab grubu"
+              placeholder={acc.host + "/grup/alt-grup"}
+              bind:value={workspaceInput}
+            />
+            <button disabled={!!busy || !workspaceInput.trim()}
+              >Grup MR’larını göster</button
+            >
+            {#if workspace}<button
+                type="button"
+                disabled={!!busy}
+                onclick={() =>
+                  work("MR’lar alınıyor", () => setWorkspace(false))}
+                >Kendi MR’larım</button
+              >{/if}
+          </form>
+          {#if workspace}
+            <p class="workspace-path">Grup · {workspace}</p>
+            <label class="review-check"
+              ><input
+                type="checkbox"
+                checked={automaticGroup}
+                disabled={!!busy}
+                onchange={(e) => {
+                  automaticGroups[groupKey] = e.currentTarget.checked;
+                  skippedAutomatic.clear();
+                  void work("Tercih kaydediliyor", persist);
+                }}
+              />
+              Bu gruptaki açık MR’ları otomatik incele ve GitLab’a yorum gönder
+            </label>
+          {/if}
+        {/if}
+        <div
+          class={[
+            "split",
+            { detail: !!selected, expanded: !!selected && expanded },
+          ]}
+        >
           <div class="panel list">
             <div class="listhead">
               <span>İNCELEMELER</span>{#if demo}<span class="sample"
@@ -786,10 +1132,16 @@
               </div>{/each}
           </div>
           {#if selected}
-            <article class="panel">
+            <article class="panel review-panel">
               <div class="between">
                 <span class="eyebrow"
                   >{selected.source} · {selected.repo} / {selected.id}</span
+                ><button class="compact" onclick={() => (expanded = !expanded)}
+                  >{expanded ? "Daralt" : "Genişlet"}</button
+                ><button
+                  disabled={!!busy || demo}
+                  onclick={() => work("Yorumlar yenileniyor", reloadReview)}
+                  >Yorumları yenile</button
                 ><button
                   class="icon"
                   disabled={!!busy}
@@ -802,51 +1154,163 @@
                   selected.branch ||
                   "Genel yorumlar"}
               </div>
-              <hr />
-              <div class="between">
-                <h3>Yorum dizileri</h3>
-                <span class="pill">{threads.length}</span>
-              </div>
-              {#each threads as t, i}
-                <button
-                  disabled={!!busy}
-                  class={["thread", { chosen: i === thread }]}
-                  onclick={() => (thread = i)}
-                >
-                  <div class="between">
-                    <b>{t.author || "Kullanıcı"}</b><small
-                      >{t.resolved
-                        ? "Çözüldü"
-                        : t.outdated
-                          ? "Eski sürüm"
-                          : "Açık"}</small
-                    >
-                  </div>
-                  {#if t.path}<code>{t.path}{t.line ? ":" + t.line : ""}</code
+              {#if latestHead || (previousReview && previousReview.sha !== reviewHead)}
+                <div class="banner">
+                  Yeni commit · {(latestHead || reviewHead).slice(0, 8)}.
+                  İncelemeyi yenile.
+                  {#if latestHead}<button
+                      disabled={!!busy}
+                      onclick={() => work("Güncel MR alınıyor", reloadReview)}
+                      >Güncel yorumları yükle</button
                     >{/if}
-                  <p>{t.body}</p></button
-                >
-              {:else}<p>{busy || "Henüz yorum yok."}</p>{/each}
+                </div>
+              {/if}
+              <hr />
+              <div class="review-scroll">
+                {#if !demo && selected.source === "GitLab"}
+                  <details class="mr-review" open={!!previousReview}>
+                    <summary
+                      >GitLab incelemesi {reviewHead
+                        ? "· " + reviewHead.slice(0, 8)
+                        : ""}</summary
+                    >
+                    <label
+                      >İnceleme sağlayıcısı<select bind:value={reviewProvider}>
+                        <option value="">Etkin kit sırası</option>
+                        {#each kit.roles.implement as id}
+                          {#if providers[id]}<option value={id}
+                              >{label[id]}</option
+                            >{/if}
+                        {/each}
+                      </select></label
+                    >
+                    <button
+                      disabled={!!busy || !!latestHead}
+                      onclick={() =>
+                        work("MR analiz ediliyor", () => runMrReview(false))}
+                      >MR’ı analiz et</button
+                    >
+                    {#if workspace}
+                      <label class="review-check"
+                        ><input
+                          type="checkbox"
+                          bind:checked={publishAfterReview}
+                        />Analiz tamamlanınca GitLab’a yorum gönder</label
+                      >
+                      {#if publishAfterReview}<button
+                          disabled={!!busy || !!latestHead}
+                          onclick={() =>
+                            work("MR incelenip yorumlanıyor", () =>
+                              runMrReview(true),
+                            )}>İncele ve yorumla</button
+                        >{/if}
+                    {/if}
+                    {#if previousReview}
+                      <div class="rendered">
+                        {@html markdown(previousReview.summary)}
+                      </div>
+                      {#if previousReview.sha !== reviewHead}<small
+                          >Önceki commit · {previousReview.sha.slice(
+                            0,
+                            8,
+                          )}</small
+                        >{:else if previousReview.published}<small
+                          >GitLab’a yayımlandı</small
+                        >{:else if workspace}
+                        <button
+                          disabled={!!busy || !!latestHead}
+                          onclick={() =>
+                            work("GitLab’a gönderiliyor", publishReview)}
+                          >İncelemeyi GitLab’a gönder</button
+                        >
+                      {/if}
+                    {/if}
+                  </details>
+                {/if}
+                <div class="between">
+                  <h3>Yorum dizileri</h3>
+                  <span class="pill">{threads.length}</span>
+                </div>
+                {#each threads as t, i}
+                  <section class={["thread", { chosen: i === thread }]}>
+                    {#if i === thread && evidence?.diff}
+                      <details class="thread-diff">
+                        <summary
+                          >Yorumdan bu yana bu dosyada değişen satırlar</summary
+                        >
+                        <pre>{evidence.diff}</pre>
+                      </details>
+                    {/if}
+                    <button
+                      class="thread-select"
+                      aria-pressed={i === thread}
+                      disabled={!!busy}
+                      onclick={() =>
+                        work("Yorum seçiliyor", () => chooseThread(i))}
+                    >
+                      <div class="between">
+                        <b>{t.author || "Kullanıcı"}</b><small
+                          >{t.resolved
+                            ? "Çözüldü"
+                            : t.outdated
+                              ? "Eski sürüm"
+                              : "Açık"}</small
+                        >
+                      </div>
+                    </button>
+                    {#if t.path}<code>{t.path}{t.line ? ":" + t.line : ""}</code
+                      >{/if}
+                    {#each t.messages || [{ body: t.body }] as message, j}
+                      {#if j > 0}<small>{message.author} · Yanıt</small>{/if}
+                      <div class="rendered">{@html markdown(message.body)}</div>
+                    {/each}
+                    {#if feedback[t.id]?.sha === reviewHead}
+                      <div class="thread-feedback rendered">
+                        {@html markdown(feedback[t.id].summary)}
+                      </div>
+                    {/if}
+                  </section>
+                {:else}<p>{busy || "Henüz yorum yok."}</p>{/each}
+                {#if active}
+                  <label
+                    >Jira veya ek bağlam<textarea
+                      rows="3"
+                      placeholder="Kart açıklamasını buraya yapıştır…"
+                      bind:value={jira}
+                    ></textarea></label
+                  >
+                  {#if !demo}<button
+                      onclick={() => (modal = "Jira Cloud")}
+                      disabled={!!busy}><Link2 size={14} />Kartı getir</button
+                    >{/if}
+                {/if}
+              </div>
               {#if active}
-                <label
-                  >Jira veya ek bağlam<textarea
-                    rows="3"
-                    placeholder="Kart açıklamasını buraya yapıştır…"
-                    bind:value={jira}
-                  ></textarea></label
-                >
-                {#if !demo}<button
-                    onclick={() => (modal = "Jira Cloud")}
-                    disabled={!!busy}><Link2 size={14} />Kartı getir</button
-                  >{/if}
-                <div class="actions cta">
+                <div class="actions cta review-actions">
+                  {#if !demo && selected.source === "GitLab" && active.resolvable && !active.resolved}
+                    <button
+                      disabled={!!busy || !!latestHead}
+                      onclick={() =>
+                        work("Yorum doğrulanıyor", () => checkThreads(false))}
+                      >Yorumu doğrula</button
+                    >
+                  {/if}
+                  {#if !demo && selected.source === "GitLab" && threads.some((t) => t.resolvable && !t.resolved)}
+                    <button
+                      disabled={!!busy || !!latestHead}
+                      onclick={() =>
+                        work("Açık yorumlar doğrulanıyor", () =>
+                          checkThreads(true),
+                        )}>Açık yorumları doğrula</button
+                    >
+                  {/if}
                   <button
-                    disabled={!!busy}
+                    disabled={!!busy || !!latestHead}
                     onclick={() => work("Hazırlanıyor", () => prepare(false))}
                     ><Sparkles size={15} />Analiz et</button
                   ><button
                     class="primary"
-                    disabled={!!busy || active.outdated}
+                    disabled={!!busy || active.outdated || !!latestHead}
                     onclick={() => work("Hazırlanıyor", () => prepare(true))}
                     ><Pencil size={15} />Düzeltme öner</button
                   >

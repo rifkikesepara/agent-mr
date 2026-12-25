@@ -37,7 +37,11 @@ impl Linked {
             && self.user == user
             && matches!(
                 (self.service.as_str(), op),
-                ("jira", "jira") | ("gitlab", "list" | "threads")
+                ("jira", "jira")
+                    | (
+                        "gitlab",
+                        "list" | "threads" | "group" | "head" | "diff" | "evidence" | "post_review"
+                    )
             )
     }
     fn public(&self) -> Value {

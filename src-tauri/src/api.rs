@@ -81,6 +81,107 @@ fn segment(v: &str) -> Res<&str> {
 fn array(v: &V) -> Res<&Vec<V>> {
     v.as_array().ok_or("Beklenmeyen yanıt".into())
 }
+fn gitlab_path(path: &str) -> Res<String> {
+    for part in path.split('/') {
+        segment(part)?;
+    }
+    Ok(path.replace('/', "%2F"))
+}
+fn commit_sha(sha: &str) -> Res<&str> {
+    if sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+        Ok(sha)
+    } else {
+        Err("Commit kimliği alınamadı.".into())
+    }
+}
+fn review_marker(sha: &str) -> String {
+    format!("<!-- agentmr-review:{sha} -->")
+}
+fn safe_review_body(body: &str) -> String {
+    body.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(|line| {
+            // GitLab interprets standalone slash commands as quick actions.
+            if line.trim_start().starts_with('/') {
+                format!("\\{line}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace('@', "@\u{200b}")
+}
+async fn thread_evidence(get: &impl Fn(&str) -> RequestBuilder, mr: &V, payload: &V) -> Res<V> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let head = commit_sha(field(&mr["sha"]))?;
+    let project = mr["source_project_id"]
+        .as_u64()
+        .ok_or("Kaynak depo bulunamadı.")?;
+    let path = field(&payload["path"]);
+    if path.is_empty() || path.len() > 1024 || path.split('/').any(|p| matches!(p, "" | ".." | "."))
+    {
+        return Err("Yorumun kaynak dosyası belirtilmemiş.".into());
+    }
+    let encoded: String = url::form_urlencoded::byte_serialize(path.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    let file = read(
+        get(&format!("projects/{project}/repository/files/{encoded}")).query(&[("ref", head)]),
+    )
+    .await;
+    let mut code = String::new();
+    let mut code_status = "Dosya okunamadı veya commit’te kaldırıldı.";
+    if let Ok(file) = file {
+        let b64 = field(&file["content"]).replace(['\n', '\r'], "");
+        if let Ok(decoded) = STANDARD.decode(b64) {
+            if let Ok(text) = String::from_utf8(decoded) {
+                let line = payload["line"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
+                let lines: Vec<_> = text.lines().collect();
+                let start = if text.len() <= 11000 {
+                    0
+                } else {
+                    line.min(lines.len().saturating_sub(1)).saturating_sub(35)
+                };
+                let take = if text.len() <= 11000 { lines.len() } else { 75 };
+                for (i, value) in lines.iter().enumerate().skip(start).take(take) {
+                    if code.len() + value.len() > 12000 {
+                        break;
+                    }
+                    code.push_str(&format!("{}: {}\n", i + 1, value));
+                }
+                code_status = "Güncel commit’teki kod. Satır numarası eski yorumdan geliyorsa konum yaklaşık olabilir.";
+            }
+        }
+    }
+    let old = field(&payload["positionSha"]);
+    let mut diff = None;
+    let mut compared = false;
+    if let Ok(old) = commit_sha(old) {
+        if old != head {
+            if let Ok(comparison) = read(
+                get(&format!("projects/{project}/repository/compare")).query(&[
+                    ("from", old),
+                    ("to", head),
+                    ("straight", "true"),
+                ]),
+            )
+            .await
+            {
+                if let Some(files) = comparison["diffs"].as_array() {
+                    compared = comparison["compare_timeout"] != true;
+                    diff = files
+                        .iter()
+                        .find(|x| x["old_path"] == path || x["new_path"] == path)
+                        .map(|x| field(&x["diff"]).chars().take(4800).collect::<String>())
+                        .filter(|s| !s.is_empty());
+                }
+            }
+        }
+    }
+    Ok(json!({"code":code,"codeStatus":code_status,"diff":diff,"compared":compared}))
+}
 const REVIEWS: &str = r#"query($owner:String!,$repo:String!,$id:Int!,$after:String){repository(owner:$owner,name:$repo){pullRequest(number:$id){headRefOid headRefName reviewThreads(first:50,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line comments(first:100){nodes{author{login} body}}}}}}}"#;
 #[tauri::command]
 pub async fn request(
@@ -92,6 +193,7 @@ pub async fn request(
     id: u64,
     key: String,
     mesai: Option<bool>,
+    payload: Option<V>,
 ) -> Res<V> {
     let base = origin(&host)?;
     let vault = entry(&base, &user)?;
@@ -111,6 +213,9 @@ pub async fn request(
         .map_err(|e| e.to_string())?;
     let gh = base == "https://github.com";
     let mut out = vec![];
+    if gh && !matches!(op.as_str(), "list" | "threads") {
+        return Err("Bu işlem GitLab hesabı gerektirir.".into());
+    }
     if op == "jira" {
         if !base.ends_with(".atlassian.net") {
             return Err("Jira Cloud adresi gerekli".into());
@@ -198,12 +303,26 @@ pub async fn request(
             c.get(format!("{base}/api/v4/{p}"))
                 .header("PRIVATE-TOKEN", &secret)
         };
-        if op == "list" {
-            for page in 1..=50 {
-                let r = read(get(&format!(
-                    "merge_requests?scope=created_by_me&state=opened&per_page=100&page={page}"
-                )))
-                .await?;
+        if matches!(op.as_str(), "list" | "group") {
+            let endpoint = if op == "group" {
+                format!(
+                    "groups/{}/merge_requests?scope=all&state=opened",
+                    gitlab_path(&repo)?
+                )
+            } else {
+                "merge_requests?scope=created_by_me&state=opened".into()
+            };
+            let mut offset = 0;
+            let mut size = 50;
+            loop {
+                let query = discussion_page(offset, size);
+                let r = match read(get(&format!("{endpoint}&{query}"))).await {
+                    Err(e) if e == INCOMPLETE && size > 1 => {
+                        size = if size == 50 { 10 } else { 1 };
+                        continue;
+                    }
+                    result => result?,
+                };
                 for x in array(&r)? {
                     let path = field(&x["web_url"])
                         .split("/-/merge_requests/")
@@ -211,18 +330,111 @@ pub async fn request(
                         .unwrap_or("")
                         .trim_start_matches(base.as_str())
                         .trim_start_matches('/');
-                    out.push(json!({"id":x["iid"],"title":x["title"],"repo":path,"branch":x["source_branch"],"updated":x["updated_at"],"source":"GitLab"}))
+                    out.push(json!({"id":x["iid"],"title":x["title"],"repo":path,"branch":x["source_branch"],"updated":x["updated_at"],"source":"GitLab","sha":x["sha"],"author":x["author"]["username"],"draft":x["draft"]==true||x["work_in_progress"]==true}))
                 }
-                if array(&r)?.len() < 100 {
+                let count = array(&r)?.len();
+                if count < size {
                     break;
+                }
+                offset += count;
+                if offset > 5000 {
+                    return Err("Bu grup 5000 açık MR sınırını aşıyor.".into());
                 }
             }
         } else {
-            for part in repo.split('/') {
-                segment(part)?;
-            }
-            let path = format!("projects/{}/merge_requests/{id}", repo.replace('/', "%2F"));
+            let path = format!("projects/{}/merge_requests/{id}", gitlab_path(&repo)?);
             let mr = read(get(&path)).await?;
+            let head = field(&mr["sha"]);
+            if op == "head" {
+                return Ok(json!(head));
+            }
+            let payload = payload.unwrap_or(V::Null);
+            if matches!(op.as_str(), "diff" | "evidence" | "post_review") {
+                commit_sha(head)?;
+                if field(&payload["sha"]) != head {
+                    return Err(
+                        "MR’a yeni commit geldi. Güncel sürümü yükleyip yeniden analiz edin."
+                            .into(),
+                    );
+                }
+            }
+            if op == "diff" {
+                let mut diffs = Vec::new();
+                let mut bytes = 0;
+                let mut offset = 0;
+                let mut size = 10;
+                let mut complete = true;
+                'pages: loop {
+                    let query = discussion_page(offset, size);
+                    let response = match read(get(&format!("{path}/diffs?{query}"))).await {
+                        Err(e) if e == INCOMPLETE && size > 1 => {
+                            size = 1;
+                            continue;
+                        }
+                        result => result?,
+                    };
+                    let files = array(&response)?;
+                    for file in files {
+                        let diff = field(&file["diff"]);
+                        bytes += diff.len();
+                        if bytes > 24000 || diffs.len() >= 80 {
+                            complete = false;
+                            break 'pages;
+                        }
+                        if diff.is_empty() || file["too_large"] == true || file["collapsed"] == true
+                        {
+                            complete = false;
+                        }
+                        diffs.push(json!({"path":file["new_path"],"diff":diff}));
+                    }
+                    if files.len() < size {
+                        break;
+                    }
+                    offset += files.len();
+                }
+                if read(get(&path)).await?["sha"] != head {
+                    return Err("Diff okunurken MR değişti. Yeniden yükleyin.".into());
+                }
+                return Ok(json!({"files":diffs,"complete":complete}));
+            }
+            if op == "evidence" {
+                return thread_evidence(&get, &mr, &payload).await;
+            }
+            if op == "post_review" {
+                let body = field(&payload["body"]).trim();
+                if body.is_empty() || body.len() > 6400 {
+                    return Err("Yorum boş veya çok uzun.".into());
+                }
+                let marker = review_marker(head);
+                for page in 1..=200 {
+                    let notes = read(get(&format!("{path}/notes?per_page=10&page={page}"))).await?;
+                    let notes = array(&notes)?;
+                    if notes.iter().any(|n| field(&n["body"]).contains(&marker)) {
+                        return Ok(json!({"duplicate":true}));
+                    }
+                    if notes.len() < 10 {
+                        break;
+                    }
+                    if page == 200 {
+                        return Err("Tekrarlanan yorum kontrolü sınırı aşıldı.".into());
+                    }
+                }
+                let current = read(get(&path)).await?;
+                if current["sha"] != head || current["state"] != "opened" {
+                    return Err("MR durumu veya commit değişti. Analizi yenileyin.".into());
+                }
+                if payload["automatic"] == true
+                    && (current["draft"] == true || current["work_in_progress"] == true)
+                {
+                    return Err("Taslak MR otomatik yorumlanmaz.".into());
+                }
+                let body = safe_review_body(body);
+                return read(c.post(format!("{base}/api/v4/{path}/notes")).header("PRIVATE-TOKEN",&secret)
+                    .json(&json!({"body":format!("### AgentMR incelemesi · `{}`\n\n{body}\n\n{marker}",&head[..8])}))).await;
+            }
+            if op != "threads" {
+                return Err("Bilinmeyen GitLab işlemi.".into());
+            }
             let mut offset = 0;
             let mut size = 20;
             loop {
@@ -253,7 +465,7 @@ pub async fn request(
                             .collect::<Vec<_>>()
                             .join("\n\n");
                         let pos = &n["position"];
-                        out.push(json!({"author":n["author"]["username"],"body":text,"path":pos["new_path"],"line":pos["new_line"],"resolved":n["resolved"],"branch":mr["source_branch"],"sha":mr["sha"],"outdated":!pos["head_sha"].is_null()&&pos["head_sha"]!=mr["sha"]}))
+                        out.push(json!({"id":t["id"],"author":n["author"]["username"],"body":text,"messages":notes.iter().map(|m|json!({"author":m["author"]["username"],"body":m["body"]})).collect::<Vec<_>>(),"path":pos["new_path"],"line":pos["new_line"].as_u64().or(pos["old_line"].as_u64()),"positionSha":pos["head_sha"],"resolved":n["resolved"],"resolvable":n["resolvable"],"branch":mr["source_branch"],"sha":mr["sha"],"outdated":!pos["head_sha"].is_null()&&pos["head_sha"]!=mr["sha"]}))
                     }
                 }
                 let count = array(&r)?.len();
@@ -275,6 +487,13 @@ pub async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generated_notes_cannot_run_quick_actions_or_mention_users() {
+        assert_eq!(
+            safe_review_body("İnceleme\r/merge\n  /close\n@owner"),
+            "İnceleme\n\\/merge\n\\  /close\n@\u{200b}owner"
+        );
+    }
     #[test]
     fn smaller_pages_resume_after_all_discussions_including_system_notes() {
         assert_eq!(discussion_page(20, 20), "per_page=20&page=2");
