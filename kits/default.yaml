@@ -1,0 +1,21 @@
+version: 1
+name: Code Review
+roles:
+  implement: [codex, agy, claude]
+  review: [claude, codex]
+  test: [agy, codex]
+rules:
+  - Yalnızca seçilen yorumun kapsamını değiştir.
+  - Davranış değişikliğini doğrulayacak bir test öner.
+skills: []
+checks: []
+permissions:
+  analyze: ask
+  apply: ask
+  commit: ask
+  push: deny
+  delegate: ask
+limits:
+  tokens: 20000
+  parallel: 2
+  depth: 2
