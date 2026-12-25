@@ -25,7 +25,19 @@ async fn read(r: RequestBuilder) -> Res<V> {
             r.status()
         ));
     }
-    r.json().await.map_err(|_| "Geçersiz yanıt".into())
+    let data = r.bytes().await.map_err(|_| INCOMPLETE)?;
+    serde_json::from_slice(&data).map_err(|e| {
+        if e.is_eof() {
+            INCOMPLETE.into()
+        } else {
+            "Sunucu JSON yerine beklenmeyen bir içerik döndürdü.".into()
+        }
+    })
+}
+const INCOMPLETE: &str = "Yanıt tamamlanmadan bağlantı kesildi. Yeniden deneyin.";
+
+fn discussion_page(offset: usize, size: usize) -> String {
+    format!("per_page={size}&page={}", offset / size + 1)
 }
 fn entry(host: &str, user: &str) -> Res<keyring::Entry> {
     keyring::Entry::new("dev.agentmr.desktop", &format!("{host}|{user}")).map_err(|e| e.to_string())
@@ -211,8 +223,18 @@ pub async fn request(
             }
             let path = format!("projects/{}/merge_requests/{id}", repo.replace('/', "%2F"));
             let mr = read(get(&path)).await?;
-            for page in 1..=20 {
-                let r = read(get(&format!("{path}/discussions?per_page=100&page={page}"))).await?;
+            let mut offset = 0;
+            let mut size = 20;
+            loop {
+                let query = discussion_page(offset, size);
+                let r = match read(get(&format!("{path}/discussions?{query}"))).await {
+                    Err(e) if e == INCOMPLETE && size > 1 => {
+                        // Keep the same absolute offset even after a partially received page.
+                        size = if size == 20 { 5 } else { 1 };
+                        continue;
+                    }
+                    result => result?,
+                };
                 for t in array(&r)? {
                     let notes = array(&t["notes"])?
                         .iter()
@@ -234,8 +256,13 @@ pub async fn request(
                         out.push(json!({"author":n["author"]["username"],"body":text,"path":pos["new_path"],"line":pos["new_line"],"resolved":n["resolved"],"branch":mr["source_branch"],"sha":mr["sha"],"outdated":!pos["head_sha"].is_null()&&pos["head_sha"]!=mr["sha"]}))
                     }
                 }
-                if array(&r)?.len() < 100 {
+                let count = array(&r)?.len();
+                if count < size {
                     break;
+                }
+                offset += count;
+                if offset > 2000 {
+                    return Err("MR 2000 tartışma sınırını aşıyor.".into());
                 }
             }
         }
@@ -248,6 +275,12 @@ pub async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smaller_pages_resume_after_all_discussions_including_system_notes() {
+        assert_eq!(discussion_page(20, 20), "per_page=20&page=2");
+        assert_eq!(discussion_page(20, 5), "per_page=5&page=5");
+        assert_eq!(discussion_page(25, 1), "per_page=1&page=26");
+    }
     #[test]
     fn confines_secrets() {
         assert!(origin("http://example.com").is_err());

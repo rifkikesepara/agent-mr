@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod api;
 mod desktop;
+mod kit;
 mod runner;
 mod store;
 use tauri::Manager;
@@ -26,6 +27,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             api::request,
+            kit::scan_kit,
             api::forget,
             desktop::mesai_accounts,
             desktop::open_mesai,

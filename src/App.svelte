@@ -28,6 +28,7 @@
   } from "@lucide/svelte";
   import { parse, stringify } from "yaml";
   import initial from "../kits/default.yaml?raw";
+  import { suggest } from "./kit.mjs";
   import { rank, validateKit, permission } from "./router.mjs";
   import logo from "../logo.svg";
   import { examples } from "./sample";
@@ -56,6 +57,50 @@
     kits = $state([initial]),
     kitIdx = $state(0);
   let kit = $derived(validateKit(parse(kits[kitIdx])));
+  type Doc = { kind: string; name: string; text: string };
+  let folder = $state(""),
+    docs = $state<Doc[]>([]),
+    picks = $state<number[]>([]),
+    searchDoc = $state("");
+  let guidance = $derived(
+    [
+      kit.rules.join("\n"),
+      ...picks.map((i) => `[${docs[i].kind}/${docs[i].name}]\n${docs[i].text}`),
+    ].join("\n"),
+  );
+  function recommend() {
+    picks = suggest(
+      docs,
+      [file, selected?.title, active?.body, cmd, jira].join(" "),
+      Math.min(
+        16000,
+        kit.limits.tokens * 2,
+        47000 - new TextEncoder().encode(old).length,
+      ),
+    );
+  }
+  async function scan(path: string) {
+    return invoke<Doc[]>("scan_kit", { root: path });
+  }
+  async function linkKit() {
+    const path = folder
+      .trim()
+      .replace(/^"|"$/g, "")
+      .replace(/[\\/]+$/, "");
+    const name = path
+      .split(/[\\/]/)
+      .filter((x) => x !== ".claude")
+      .pop();
+    if (!name || kits.some((t) => parse(t).name === name))
+      throw Error(
+        "Bu ad zaten kullanılıyor. Mevcut kiti seçin veya farklı bir klasör kullanın.",
+      );
+    const items = await scan(path);
+    kitText = stringify({ ...parse(initial), name, folder: path });
+    await saveKit();
+    folder = "";
+    notice = name + " eklendi · " + items.length + " belge";
+  }
   let commitEnabled = $derived(
     autoCommit && permission("commit", {}, kit.permissions) !== "deny",
   );
@@ -97,11 +142,12 @@
   );
   let spent = $derived(tasks.reduce((n, t) => n + (t.tokens ?? 0), 0));
   let context = $derived(
-    [selected?.title, active?.body, file, jira, cmd, kit.rules.join("\n")]
+    [selected?.title, active?.body, file, jira, cmd, guidance]
       .filter(Boolean)
       .join("\n"),
   );
   let estimate = $derived(Math.ceil((context.length + old.length) / 3) + 650);
+  let contextSize = $derived(new TextEncoder().encode(context + old).length);
   let candidates = $derived(
     rank(
       kit.roles.implement.map((id: string) => {
@@ -144,7 +190,7 @@
       active?.body,
       cmd,
       jira,
-      kit.rules.join("\n"),
+      guidance,
       draft?.summary,
       draft?.before,
       draft?.after,
@@ -460,6 +506,13 @@
     old = "";
     draft = null;
     agent = "";
+    picks = [];
+    searchDoc = "";
+    docs = [];
+    if (kit.folder && !demo) {
+      docs = await scan(kit.folder);
+      recommend();
+    }
     modal = "Görev hazırla";
   }
   async function readFile() {
@@ -533,6 +586,11 @@
   }
   async function saveKit() {
     const k = validateKit(parse(kitText, { maxAliasCount: 10 }));
+    if (k.folder !== undefined) {
+      if (typeof k.folder !== "string")
+        throw Error("Klasör yolunu kontrol edin.");
+      await scan(k.folder);
+    }
     kits = [stringify(k), ...kits.filter((t) => parse(t).name !== k.name)];
     kitIdx = 0;
     kitText = kits[0];
@@ -782,12 +840,14 @@
                     disabled={!!busy}><Link2 size={14} />Kartı getir</button
                   >{/if}
                 <div class="actions cta">
-                  <button disabled={!!busy} onclick={() => prepare(false)}
+                  <button
+                    disabled={!!busy}
+                    onclick={() => work("Hazırlanıyor", () => prepare(false))}
                     ><Sparkles size={15} />Analiz et</button
                   ><button
                     class="primary"
                     disabled={!!busy || active.outdated}
-                    onclick={() => prepare(true)}
+                    onclick={() => work("Hazırlanıyor", () => prepare(true))}
                     ><Pencil size={15} />Düzeltme öner</button
                   >
                 </div>
@@ -824,6 +884,26 @@
             ><Check size={16} />Kiti kaydet</button
           >
         </div>
+        {#if desktop}
+          <div class="panel box">
+            <label
+              >Yerel kit klasörü<input
+                placeholder="C:\Repos\ornek-agent-kit"
+                bind:value={folder}
+              /></label
+            >
+            <p>
+              Depo kökünü veya .claude klasörünü gir. Kurallar, beceriler, iş
+              akışları ve ajanlar her görevde yeniden okunur. Betikler
+              çalıştırılmaz.
+            </p>
+            <button
+              disabled={!!busy || !folder.trim()}
+              onclick={() => work("Kit okunuyor", linkKit)}
+              >Klasörden kit ekle</button
+            >
+          </div>
+        {/if}
         <p>
           Yeni bir kit oluşturmak için adı değiştir. Aynı adla kaydetmek mevcut
           kitin üzerine yazar.
@@ -1177,6 +1257,52 @@
           <label
             >Ek talimat<textarea rows="2" bind:value={cmd}></textarea></label
           >
+          {#if docs.length}
+            <details open>
+              <summary
+                >Kit belgeleri · {picks.length} / {docs.length} seçili</summary
+              >
+              <p>
+                Yalnızca işaretli belgeler CLI'a gönderilir. İş akışı önermek
+                için ek talimata /komut yaz.
+              </p>
+              <div class="between">
+                <button onclick={recommend}>Yeniden öner</button>
+                <button onclick={() => (picks = [])}>Seçimi temizle</button>
+              </div>
+              <input
+                aria-label="Kit belgesi ara"
+                placeholder="Ad veya tür ara"
+                bind:value={searchDoc}
+              />
+              <div style="max-height:180px;overflow:auto">
+                {#each docs as doc, i}
+                  {#if (doc.kind + "/" + doc.name)
+                    .toLowerCase()
+                    .includes(searchDoc.toLowerCase())}
+                    <label
+                      style="display:flex;flex-direction:row;align-items:center;gap:8px"
+                    >
+                      <input
+                        style="width:auto"
+                        type="checkbox"
+                        value={i}
+                        checked={picks.includes(i)}
+                        onchange={(e) =>
+                          (picks = e.currentTarget.checked
+                            ? [...picks, i]
+                            : picks.filter((x) => x !== i))}
+                      />
+                      {doc.kind}/{doc.name} · ~{Math.ceil(doc.text.length / 3)} token
+                    </label>
+                  {/if}
+                {/each}
+              </div>
+            </details>
+          {/if}
+          {#if contextSize > 48000}<p>
+              48 KB sınırı aşıldı. Daha az belge seçin veya bağlamı kısaltın.
+            </p>{/if}
           <details>
             <summary>Gönderilecek bağlam</summary>
             <pre>{context}</pre>
@@ -1192,7 +1318,8 @@
           <p>{active.body}</p>{/if}
         <button
           class="primary"
-          disabled={!!busy || (!demo && (!chosen || (edit && !old)))}
+          disabled={!!busy ||
+            (!demo && (contextSize > 48000 || !chosen || (edit && !old)))}
           onclick={() => work("Ajan çalışıyor", start)}
           ><Sparkles size={15} />{demo
             ? "Örneği görüntüle"

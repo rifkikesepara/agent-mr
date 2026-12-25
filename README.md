@@ -22,7 +22,7 @@ Windows çıktısı `src-tauri/target/release/agent-mr.exe` yolunda oluşur. Kur
 
 ## MesAI ve sağlayıcılar
 
-AgentMR 0.2.0 ve MesAI 2.1.2 sürümlerini aynı Windows kullanıcısında varsayılan konumlarına kur. İki uygulamanın yan menüsünde diğerini açan bir düğme bulunur.
+AgentMR 0.2.0 ve MesAI 2.1.2 veya sonraki sürümlerini aynı Windows kullanıcısında varsayılan konumlarına kur. İki uygulamanın yan menüsünde diğerini açan bir düğme bulunur.
 
 MesAI'de **GitLab ve Jira erişimini paylaş** seçeneği isteğe bağlıdır. Etkinleştirildiğinde MesAI, uygun HTTPS GitLab ve Jira Cloud hesaplarını geçerli Windows kullanıcısına bağlı DPAPI şifrelemesiyle paylaşır. AgentMR açılışta, yeniden odaklanıldığında ve yenilemede bu kaydı kontrol eder. Eşleşen yerel Git hesabı önceliklidir. Jira kartını açarken **MesAI hesabıyla oku** seçeneğini kullan. GitHub ayrı bağlanır. Jenkins ve model anahtarları aktarılmaz.
 
@@ -54,6 +54,14 @@ Yayıncı sürümü package.json, Cargo.toml ve tauri.conf.json içinde aynı de
 - Aday sıralaması ölçülmüş tüketim, tahmini bağlam, başarısız denemeler ve süreyi kullanır. Yeterli geçmiş yoksa kit sırası belirleyicidir. Bütçe bir ön tahmindir. Modelin kesin tüketimini sınırlamaz. Başarı ölçümü şu anda CLI sonucuna dayanır.
 - Güvenlik kontrolleri tam işletim sistemi izolasyonu sağlamaz. Yalnızca güvendiğin CLI kurulumlarını ve depoları kullan. Aynı dosyada bekleyen değişiklik, uyumsuz origin veya SHA ve proje dışına çıkan yol reddedilir. En çok 32 KB olan desteklenen UTF-8 kaynakları kullan. Fork eşleştirmesi, GitLab alt dizin kurulumları ve tüm sayfalama uçları desteklenmez.
 - Henüz geliştirilmekte olanlar arasında worktree üzerinde paralel kod yazma, otomatik testler, çakışma yönetimi, proje otomasyonu, turbo mod, uzaktan erişim ve uzak Git yazma işlemleri bulunur.
+
+## Yerel kitler
+
+Agent Kit ekranında yerel deponun tam yolunu gir ve **Klasörden kit ekle** düğmesine bas. Etkin kit seçimi uygulama genelinde geçerlidir. Klasör yolu YAML içindeki `folder` alanında saklanır. Kit güncellendiğinde bir sonraki görevde belgeler yeniden okunur.
+
+Desteklenen yollar `.claude/rules/*.md`, `.claude/skills/*/SKILL.md`, `.claude/workflows/*.md` ve `.claude/agents/*.md`. En fazla 512 UTF-8 belge ve toplam 8 MB okunur. Betikler ve ayar dosyaları yüklenmez.
+
+Görev ekranında dosya, başlık, yorum ve ek talimatla eşleşen en fazla dört belge önerilir. Bir iş akışı veya ajan belgesini önermek için ek talimata `/dosya-adı` yazıp **Yeniden öner** düğmesine bas. İstersen belgeleri elle seç. Tüm kurallar otomatik eklenmez. **Gönderilecek bağlam** bölümünü kontrol et. Seçilen metinler görev ve takip eden incelemeler için CLI'a iletilir.
 
 ## Doğrulama
 
