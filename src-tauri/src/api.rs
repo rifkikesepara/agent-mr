@@ -1,7 +1,7 @@
 use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value as V};
 pub type Res<T> = Result<T, String>;
-fn origin(host: &str) -> Res<String> {
+pub(crate) fn origin(host: &str) -> Res<String> {
     let u = url::Url::parse(host).map_err(|_| "Geçersiz sunucu")?;
     if u.scheme() != "https"
         || u.path() != "/"
@@ -79,10 +79,14 @@ pub async fn request(
     repo: String,
     id: u64,
     key: String,
+    mesai: Option<bool>,
 ) -> Res<V> {
     let base = origin(&host)?;
     let vault = entry(&base, &user)?;
-    let secret = if token.is_empty() {
+    let linked = mesai.unwrap_or(false);
+    let secret = if linked {
+        crate::desktop::linked_secret(&base, &user, &op)?
+    } else if token.is_empty() {
         vault.get_password().map_err(|_| "Kayıtlı token yok")?
     } else {
         token.clone()
@@ -236,7 +240,7 @@ pub async fn request(
             }
         }
     }
-    if !token.is_empty() && op == "list" {
+    if !linked && !token.is_empty() && op == "list" {
         vault.set_password(&secret).map_err(|e| e.to_string())?
     }
     Ok(V::Array(out))

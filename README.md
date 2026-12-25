@@ -18,7 +18,23 @@ pnpm build
 cargo build --manifest-path src-tauri/Cargo.toml --release --features custom-protocol
 ```
 
-Windows çıktısı `src-tauri/target/release/agent-mr.exe` yolunda oluşur. İmzalı kurulum paketi henüz yok.
+Windows çıktısı `src-tauri/target/release/agent-mr.exe` yolunda oluşur. Kurulum için [son GitHub sürümündeki](https://github.com/rifkikesepara/agent-mr/releases/latest) x64 kurulum dosyasını kullan. Güncelleyici imzası, Windows Authenticode sertifikasından ayrıdır.
+
+## MesAI ve sağlayıcılar
+
+AgentMR 0.2.0 ve MesAI 2.1.2 sürümlerini aynı Windows kullanıcısında varsayılan konumlarına kur. İki uygulamanın yan menüsünde diğerini açan bir düğme bulunur.
+
+MesAI'de **GitLab ve Jira erişimini paylaş** seçeneği isteğe bağlıdır. Etkinleştirildiğinde MesAI, uygun HTTPS GitLab ve Jira Cloud hesaplarını geçerli Windows kullanıcısına bağlı DPAPI şifrelemesiyle paylaşır. AgentMR açılışta, yeniden odaklanıldığında ve yenilemede bu kaydı kontrol eder. Eşleşen yerel Git hesabı önceliklidir. Jira kartını açarken **MesAI hesabıyla oku** seçeneğini kullan. GitHub ayrı bağlanır. Jenkins ve model anahtarları aktarılmaz.
+
+Paylaşımı kapatmak yeni istekleri engeller. Önceden yüklenmiş yorum ve görevlerin geçmişini temizlemez. Aynı Windows kullanıcısının yetkileriyle çalışan diğer yazılımlar da DPAPI kayıtlarına erişebilir. Paylaşılan tokenın asıl izinleri değişmez.
+
+**Sağlayıcılar** ekranında eksik CLI için **Yükle** düğmesini kullan. Kurulumu onayladığında WinGet resmi paket kimlikleriyle çalışır. Desteklenen paketler OpenAI.Codex, Anthropic.ClaudeCode ve Google.AntigravityCLI. Oturum açma sağlayıcının kendi aracında yapılır.
+
+## GitHub güncellemeleri
+
+Her açılışta GitHub Releases üzerinden son sürüm denetlenir. **Ayarlar** ekranından elle denetleyebilir veya otomatik kurulumu açabilirsin. Yeni sürüm otomatik yüklenirse uygulama yeniden başlar. Varsayılan olarak kurulum onay bekler.
+
+Yayıncı sürümü package.json, Cargo.toml ve tauri.conf.json içinde aynı değere getirir. Özel anahtarın yolu TAURI_SIGNING_PRIVATE_KEY ortam değişkeninden sağlanır. Anahtarı depoya ekleme. `pnpm tauri build --ci` ardından `node scripts/manifest.mjs` çalıştır. Kurulum dosyasını, .sig ve latest.json dosyalarını ilgili vX.Y.Z etiketli GitHub sürümüne birlikte ekle. Farklı bir depo için kendi anahtarını, uç noktanı ve izin verilen indirme kaynağını yapılandır.
 
 ## İlk kullanım
 

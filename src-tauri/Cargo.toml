@@ -1,18 +1,22 @@
 [package]
 name="agent-mr"
-version="0.1.0"
+version="0.2.0"
 edition="2021"
 [features]
-custom-protocol=["tauri/custom-protocol"]
+custom-protocol= ["tauri/custom-protocol"]
 [build-dependencies]
-tauri-build="2"
+tauri-build= { version = "2", features = [] }
 [dependencies]
-tauri="2"
-serde={version="1",features=["derive"]}
+tauri= { version = "2", features = [] }
+serde= {version="1",features= ["derive"] }
 serde_json="1"
-rusqlite={version="0.37",features=["bundled"]}
-reqwest={version="0.12",default-features=false,features=["json","native-tls"]}
-keyring={version="3",features=["windows-native"]}
-tokio={version="1",features=["process","time","io-util"]}
+rusqlite= {version="0.37",features= ["bundled"] }
+reqwest= {version="0.12",default-features=false,features= ["json", "native-tls"] }
+keyring= {version="3",features= ["windows-native"] }
+tokio= {version="1",features= ["process", "time", "io-util"] }
 url="2"
 tempfile="3"
+tauri-plugin-single-instance="2"
+tauri-plugin-updater="2"
+windows-sys= {version="0.61",features= ["Win32_Security_Cryptography", "Win32_Foundation"] }
+base64="0.22"

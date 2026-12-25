@@ -8,7 +8,7 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 fn command(name: &str) -> Command {
-    let mut c = Command::new(name);
+    let mut c = Command::new(crate::desktop::executable(name));
     #[cfg(windows)]
     c.creation_flags(0x08000000);
     c.kill_on_drop(true);

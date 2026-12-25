@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
+  import { getVersion } from "@tauri-apps/api/app";
   import {
     Inbox,
     ListChecks,
@@ -273,12 +274,102 @@
       kitIdx,
       projects,
       autoCommit,
+      autoUpdate,
     });
     if (desktop) await invoke("save", { value });
     else localStorage.setItem("agentmr", value);
   }
   async function probe() {
     if (desktop) providers = await invoke("probe");
+  }
+  const cliPackages: Record<string, string> = {
+    agy: "Google.AntigravityCLI",
+    codex: "OpenAI.Codex",
+    claude: "Anthropic.ClaudeCode",
+  };
+  let installId = $state(""),
+    linkedJira = $state<any>(null),
+    shareError = $state(""),
+    version = $state(""),
+    available = $state(""),
+    autoUpdate = $state(false),
+    checking = $state(false),
+    updateInfo = $state("Henüz kontrol edilmedi.");
+  let linkedGit = $derived(accounts.find((a) => a.mesai));
+  async function refreshShare() {
+    if (!desktop) return false;
+    let links: any[] = [];
+    shareError = "";
+    try {
+      links = await invoke<any[]>("mesai_accounts");
+    } catch (e) {
+      shareError = String(e);
+    }
+    linkedJira = links.find((a) => a.service === "jira") ?? null;
+    const previous = acc;
+    const git = links.filter((a) => a.service === "gitlab");
+    const local = accounts.filter((a) => !a.mesai);
+    const next = [
+      ...local,
+      ...git.filter(
+        (a) => !local.some((l) => l.host === a.host && l.user === a.user),
+      ),
+    ];
+    const index = next.findIndex(
+      (a) => a.host === previous?.host && a.user === previous?.user,
+    );
+    accounts = next;
+    account = Math.max(0, index);
+    if (index < 0 && (previous || acc)) {
+      selected = null;
+      rows = [];
+      threads = [];
+      return true;
+    }
+    return false;
+  }
+  async function refreshOnFocus() {
+    if (!desktop || busy || modal) return;
+    await work("Bağlantılar", async () => {
+      if (await refreshShare()) await sync();
+    });
+  }
+  async function checkUpdates(atStartup = false) {
+    if (!desktop || checking) return;
+    checking = true;
+    try {
+      updateInfo = "GitHub kontrol ediliyor…";
+      available =
+        (await invoke<string | null>("update", { install: null })) || "";
+      updateInfo = available
+        ? "Yeni sürüm · v" + available
+        : "Güncelsin · v" + version;
+      if (atStartup && autoUpdate && available && !modal) await installUpdate();
+    } catch (e) {
+      updateInfo = String(e);
+    } finally {
+      checking = false;
+    }
+  }
+  async function installUpdate() {
+    updateInfo = "Paket indiriliyor ve imza kontrol ediliyor…";
+    try {
+      await invoke("update", { install: available });
+    } catch (e) {
+      updateInfo = String(e);
+    }
+  }
+  async function installCli() {
+    const id = installId;
+    await invoke("install_cli", { agent: id });
+    await probe();
+    close();
+    notice = providers[id]
+      ? label[id] +
+        " kuruldu. Oturum açmak için terminalde " +
+        id +
+        " komutunu çalıştır."
+      : "Kurulum tamamlandı. PATH güncellemesi için uygulamayı yeniden başlat.";
   }
   onMount(() => {
     void work("Açılıyor", async () => {
@@ -295,6 +386,13 @@
       kitText = kits[kitIdx];
       projects = s.projects || {};
       autoCommit = s.autoCommit === true;
+      autoUpdate = s.autoUpdate === true;
+      if (desktop) {
+        version = await getVersion();
+        await refreshShare();
+        if (autoUpdate) await checkUpdates(true);
+        else void checkUpdates();
+      }
       await probe();
       if (acc) await sync();
     });
@@ -452,6 +550,7 @@
 </script>
 
 <svelte:window
+  onfocus={refreshOnFocus}
   onkeydown={(e) => {
     if (e.key === "Escape" && !busy) {
       if (modal) close();
@@ -487,7 +586,7 @@
       >
         {#if demo}<option value="0">Örnekler</option
           >{/if}{#each accounts as a, i}<option value={i}
-            >{a.user} · {a.host}</option
+            >{a.user} · {a.host}{a.mesai ? " · MesAI" : ""}</option
           >{/each}<option value="add">+ Hesap bağla</option></select
       >
     </div>
@@ -506,6 +605,18 @@
           >{/if}</button
       >
     {/each}
+    {#if desktop}
+      <button
+        disabled={!!busy}
+        onclick={() =>
+          work("MesAI", async () => {
+            await invoke("open_mesai");
+          })}><Link2 size={18} />MesAI’yi aç</button
+      >
+      {#if available}<button class="current" onclick={() => go("Ayarlar")}
+          ><RefreshCw size={16} />v{available} hazır</button
+        >{/if}
+    {/if}
     <div class="foot">
       <div><Activity size={15} />Token kullanımı</div>
       <strong>{spent.toLocaleString("tr-TR")}</strong><small
@@ -515,7 +626,7 @@
     <div class="version">
       <i class={["", { online: desktop }]}></i>{desktop
         ? "Masaüstü"
-        : "Tarayıcı önizleme"}<span>v0.1</span>
+        : "Tarayıcı önizleme"}<span>{version ? "v" + version : ""}</span>
     </div>
   </aside>
   <main>
@@ -546,8 +657,13 @@
             <h1>Gelen kutusu <span>{source.length}</span></h1>
             <p>Açtığın merge ve pull request’lerdeki incelemeler.</p>
           </div>
-          <button disabled={!!busy} onclick={() => work("Eşitleniyor", sync)}
-            ><RefreshCw size={15} />Yenile</button
+          <button
+            disabled={!!busy}
+            onclick={() =>
+              work("Eşitleniyor", async () => {
+                await refreshShare();
+                await sync();
+              })}><RefreshCw size={15} />Yenile</button
           >
         </div>
         <div class="tools">
@@ -763,6 +879,14 @@
               >
             </div>
             <p>{providers[id] || id + " · PATH üzerinde aranır"}</p>
+            {#if !providers[id] && desktop}<button
+                class="primary"
+                disabled={!!busy}
+                onclick={() => {
+                  installId = id;
+                  modal = "CLI yükle";
+                }}><Plus size={15} />Yükle</button
+              >{/if}
             {#if id === "agy"}<small
                 >Deneysel · Plan modu ve CLI korumalı ortamı gerekir.</small
               >{/if}
@@ -770,22 +894,82 @@
       {:else}
         <h1>Ayarlar</h1>
         <p>Bağlantılar ve bu cihazdaki kayıtlar.</p>
+        {#if desktop}
+          <div class="panel box">
+            <div class="between">
+              <h3>AgentMR · v{version}</h3>
+              <button
+                disabled={checking || !!busy}
+                onclick={() => checkUpdates()}
+                ><RefreshCw size={14} />Güncellemeleri denetle</button
+              >
+            </div>
+            <p>{updateInfo}</p>
+            {#if available}<button
+                disabled={checking || !!busy}
+                class="primary"
+                onclick={() => work("Güncelleniyor", installUpdate)}
+                >Güncelle ve yeniden başlat</button
+              >{/if}
+            <label
+              ><input
+                type="checkbox"
+                style="display:inline;width:auto"
+                checked={autoUpdate}
+                onchange={(e) => {
+                  autoUpdate = e.currentTarget.checked;
+                  void work("Kaydediliyor", persist);
+                }}
+              /> Başlangıçta imzalı güncellemeleri otomatik yükle</label
+            >
+            <small
+              >Her açılışta GitHub kontrol edilir. Otomatik yükleme açıksa yeni
+              sürüm kurulduğunda uygulama yeniden başlar.</small
+            >
+          </div>
+          <div class="panel box">
+            <div class="between">
+              <h3>MesAI bağlantıları</h3>
+              <button
+                disabled={!!busy}
+                onclick={() =>
+                  work("Yenileniyor", async () => {
+                    await refreshShare();
+                    await sync();
+                  })}>Yenile</button
+              >
+            </div>
+            <p>
+              {shareError ||
+                (!linkedJira && !linkedGit
+                  ? "MesAI’de “GitLab ve Jira erişimini paylaş” seçeneğini aç."
+                  : "Paylaşım MesAI üzerinden yönetilir. Yerel hesaplar korunur.")}
+            </p>
+            {#if linkedGit}<p>
+                GitLab · {linkedGit.user} · {linkedGit.host}
+              </p>{/if}
+            {#if linkedJira}<p>
+                Jira · {linkedJira.user} · {linkedJira.host}
+              </p>{/if}
+          </div>
+        {/if}
         <div class="panel box">
           <h3>Git hesapları</h3>
           {#each accounts as a, i}<div class="between">
               <p>{a.user} · {a.host}</p>
-              <button
-                disabled={!!busy}
-                onclick={() =>
-                  work("Kaldırılıyor", async () => {
-                    await invoke("forget", a);
-                    accounts = accounts.filter((x) => x !== a);
-                    account = 0;
-                    rows = [];
-                    await persist();
-                    await sync();
-                  })}>Bağlantıyı kaldır</button
-              >
+              {#if a.mesai}<span class="pill">MesAI</span>{:else}
+                <button
+                  disabled={!!busy}
+                  onclick={() =>
+                    work("Kaldırılıyor", async () => {
+                      await invoke("forget", a);
+                      accounts = accounts.filter((x) => x !== a);
+                      account = 0;
+                      rows = [];
+                      await persist();
+                      await sync();
+                    })}>Bağlantıyı kaldır</button
+                >{/if}
             </div>{/each}
           <button onclick={() => (modal = "Hesap bağla")}
             ><Plus size={15} />Hesap bağla</button
@@ -879,7 +1063,41 @@
           disabled={!!busy || !desktop}
           onclick={() => work("Bağlanıyor", connect)}>Hesabı bağla</button
         >
+      {:else if modal === "CLI yükle"}
+        <p>
+          {label[installId]} bu bilgisayara Windows Paket Yöneticisi aracılığıyla
+          yüklenecek.
+        </p>
+        <pre>{cliPackages[installId]} · winget</pre>
+        <p>
+          Yükle seçeneğiyle WinGet kaynak ve paket koşullarını kabul edersin.
+          Kurulumdan sonra CLI’ın kendi oturumunu açman gerekir.
+        </p>
+        <button
+          class="primary"
+          disabled={!!busy}
+          onclick={() => work("Kuruluyor", installCli)}>Yükle</button
+        >
       {:else if modal === "Jira Cloud"}
+        {#if linkedJira}
+          <p>MesAI · {linkedJira.host} · {linkedJira.user}</p>
+          <label
+            >Kart anahtarı<input
+              bind:value={key}
+              placeholder="PAY-123"
+            /></label
+          >
+          <button
+            disabled={!!busy || !key}
+            class="primary"
+            onclick={() =>
+              work("Okunuyor", async () => {
+                jira = await api(linkedJira, "jira", "", {}, key);
+                close();
+              })}>MesAI hesabıyla oku</button
+          >
+          <hr />
+        {/if}
         <p>
           Kişisel REST isteği. Bilgiler yalnızca bu istek için kullanılır. Alan
           bazında kısıtlanmış tokenlar desteklenmez.
@@ -951,7 +1169,8 @@
               >{#each candidates as a}<option
                   value={a.id}
                   disabled={!!a.blocked}
-                  >{label[a.id]} · {a.blocked || "~" + a.total + " token"}</option
+                  >{label[a.id]} · {a.blocked ||
+                    "~" + a.total + " token"}</option
                 >{/each}</select
             ></label
           >
